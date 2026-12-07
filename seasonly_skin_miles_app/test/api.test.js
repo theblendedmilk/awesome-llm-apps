@@ -6,6 +6,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { createApp } = require('../server/app');
+const { closeAll } = require('../server/db');
+const { startDb } = require('./harness');
 const images = require('../server/images');
 
 let server, base, ctx;
@@ -16,14 +18,20 @@ const fakeScan = async (jpeg, { lang }) => ({ face: true, skinType: 'combination
   headline: lang === 'en' ? 'Glowing' : 'Lumineuse', summary: 'ok', tips: ['a', 'b', 'c'], ritual: 'kobido', products: ['serum-tensiolift', 'nope'] });
 const quiet = { info() {}, warn() {}, error() {} };
 
+let database;
 before(async () => {
+  database = await startDb();
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'seasonly-test-'));
-  ctx = createApp({ dbFile: ':memory:', dataDir, env: { DEV_SHOW_CODES: '1', OTP_SEND_PER_IP: '1000', OTP_VERIFY_PER_IP: '1000', ADMIN_EMAIL: 'admin@seasonly.fr', ADMIN_PASSWORD: 'test-password-123', ADMIN_LOGIN_PER_IP: '1000' }, log: quiet,
+  ctx = await createApp({ connectionString: database.connectionString, dataDir, env: { DEV_SHOW_CODES: '1', OTP_SEND_PER_IP: '1000', OTP_VERIFY_PER_IP: '1000', ADMIN_EMAIL: 'admin@seasonly.fr', ADMIN_PASSWORD: 'test-password-123', ADMIN_LOGIN_PER_IP: '1000', CRON_SECRET: 'test-cron-secret' }, log: quiet,
     clock: () => new Date(Date.now() + skew), skinAnalyzer: fakeScan });
   await new Promise((ok) => { server = ctx.app.listen(0, '127.0.0.1', ok); });
   base = `http://127.0.0.1:${server.address().port}`;
 });
-after(() => new Promise((ok) => server.close(ok)));
+after(async () => {
+  await new Promise((ok) => server.close(ok));
+  await closeAll();
+  await database.stop();
+});
 
 /* A tiny client that keeps its own cookie, like one phone. */
 function client(lang = 'en') {
@@ -135,7 +143,7 @@ test('sign-up, wrong codes, confirmation and welcome gift', async () => {
   const dup = await client().call('POST', '/api/auth/signup', { first: 'X', email: 'other@example.fr', phone: '06 99 88 77 66', consent: true, address: ADDR, gender: 'female' });
   assert.equal(dup.status, 409);
   // The code was "sent" by SMS and logged in the outbox (no provider configured).
-  const sms = ctx.db.prepare("SELECT * FROM outbox WHERE channel = 'sms' AND to_addr = '+33699887766'").get();
+  const sms = await ctx.db.prepare("SELECT * FROM outbox WHERE channel = 'sms' AND to_addr = '+33699887766'").get();
   assert.ok(sms.body.includes(r.data.devCode));
   assert.equal(sms.status, 'logged');
 });
@@ -289,7 +297,7 @@ test('miles are credited only after payment and taken back on refund', async () 
   assert.equal(o.status, 'pending');
   assert.equal(o.miles, 158);
   assert.equal(await miles(c), start, 'no miles before payment');
-  assert.ok(ctx.db.prepare('SELECT 1 FROM outbox WHERE to_addr = ? AND subject LIKE ?').get(u.email, `%order ${o.id}%`), 'order email');
+  assert.ok(await ctx.db.prepare('SELECT 1 FROM outbox WHERE to_addr = ? AND subject LIKE ?').get(u.email, `%order ${o.id}%`), 'order email');
   r = await adminOp(a, 'orders', u.id, o.id, 'pay');
   assert.equal(r.status, 200);
   assert.equal(r.data.item.credited, 158);
@@ -320,7 +328,7 @@ test('miles are credited only after payment and taken back on refund', async () 
   const b = r.data.result.booking;
   assert.equal(b.status, 'booked');
   assert.equal(await miles(c), before);
-  const mail = ctx.db.prepare('SELECT * FROM outbox WHERE to_addr = ? AND subject LIKE ? ORDER BY id DESC').get(u.email, '%is booked%');
+  const mail = await ctx.db.prepare('SELECT * FROM outbox WHERE to_addr = ? AND subject LIKE ? ORDER BY id DESC').get(u.email, '%is booked%');
   assert.ok(mail && mail.body.includes('4 passage de la Canopée') && mail.body.includes('google.com/maps/dir'), 'booking confirmation with directions');
   await adminOp(a, 'bookings', u.id, b.id, 'pay');
   assert.ok(await miles(c) > before);
@@ -333,7 +341,7 @@ test('booking confirmation is never emailed to an unconfirmed address', async ()
   const c = client();
   const u = await signup(c); // phone confirmed only
   await act(c, 'book', { studio: 'canopee', service: 'gym', day: 2, slot: '10:00' });
-  assert.equal(ctx.db.prepare('SELECT COUNT(*) AS n FROM outbox WHERE to_addr = ? AND subject LIKE ?').get(u.email, '%is booked%').n, 0);
+  assert.equal((await ctx.db.prepare('SELECT COUNT(*) AS n FROM outbox WHERE to_addr = ? AND subject LIKE ?').get(u.email, '%is booked%')).n, 0);
 });
 
 test('push reminder one hour before the treatment', async () => {
@@ -343,7 +351,7 @@ test('push reminder one hour before the treatment', async () => {
   assert.equal(await ctx.runReminders(b.startAt - 2 * 3600 * 1000), 0, 'too early');
   assert.equal(await ctx.runReminders(b.startAt - 55 * 60 * 1000), 1, 'within the hour');
   assert.equal(await ctx.runReminders(b.startAt - 50 * 60 * 1000), 0, 'only once');
-  const push = ctx.db.prepare("SELECT * FROM outbox WHERE channel = 'push' AND subject LIKE ? ORDER BY id DESC").get('%starts at 10:00%');
+  const push = await ctx.db.prepare("SELECT * FROM outbox WHERE channel = 'push' AND subject LIKE ? ORDER BY id DESC").get('%starts at 10:00%');
   assert.ok(push, 'reminder sent');
   const state = (await c.call('GET', '/api/me')).data.user.state;
   assert.equal(state.bookings.find((x) => x.id === b.id).reminded, true);
@@ -360,7 +368,7 @@ test('support, feedback and ideas reach the admin inbox', async () => {
   assert.equal((await c.call('POST', '/api/support', { topic: 'Booking', message: 'hi' })).status, 400, 'too short');
   let r = await c.call('POST', '/api/support', { topic: 'Booking', ref: 'BK-1', message: 'Can I move my treatment to Friday?' });
   assert.equal(r.status, 201);
-  assert.ok(ctx.db.prepare("SELECT 1 FROM outbox WHERE to_addr = 'hello@seasonly.fr' AND subject LIKE ?").get(`%Support #${r.data.id}%`), 'team notified');
+  assert.ok(await ctx.db.prepare("SELECT 1 FROM outbox WHERE to_addr = 'hello@seasonly.fr' AND subject LIKE ?").get(`%Support #${r.data.id}%`), 'team notified');
   assert.equal((await c.call('POST', '/api/feedback', { kind: 'feedback', rating: 9, message: 'Great' })).status, 400);
   assert.equal((await c.call('POST', '/api/feedback', { kind: 'feedback', rating: 5, message: 'Love the rituals' })).status, 201);
   assert.equal((await c.call('POST', '/api/feedback', { kind: 'idea', message: 'A night routine timer please' })).status, 201);
@@ -373,13 +381,13 @@ test('support, feedback and ideas reach the admin inbox', async () => {
   const mine = (await c.call('GET', '/api/me/messages')).data.messages.find((m) => m.id === sup.id);
   assert.equal(mine.reply, 'Of course, done!');
   assert.equal(mine.status, 'resolved');
-  assert.ok(ctx.db.prepare('SELECT 1 FROM outbox WHERE to_addr = ? AND body LIKE ?').get(u.email, '%Of course, done!%'), 'reply emailed');
+  assert.ok(await ctx.db.prepare('SELECT 1 FROM outbox WHERE to_addr = ? AND body LIKE ?').get(u.email, '%Of course, done!%'), 'reply emailed');
   assert.equal((await a.call('GET', '/api/admin/messages?kind=idea')).data.messages.every((m) => m.kind === 'idea'), true);
 });
 
 test('admin panel is closed without a password; codes only go to served countries', async () => {
   const fs2 = require('node:fs');
-  const closed = createApp({ dbFile: ':memory:', dataDir: fs2.mkdtempSync(path.join(os.tmpdir(), 'seasonly-closed-')), env: { NODE_ENV: '', ADMIN_PASSWORD: '' }, log: quiet });
+  const closed = await createApp({ connectionString: database.connectionString, dataDir: fs2.mkdtempSync(path.join(os.tmpdir(), 'seasonly-closed-')), env: { NODE_ENV: '', ADMIN_PASSWORD: '' }, log: quiet });
   const s2 = await new Promise((ok) => { const x = closed.app.listen(0, '127.0.0.1', () => ok(x)); });
   const res = await fetch(`http://127.0.0.1:${s2.address().port}/api/admin/login`, { method: 'POST', headers: { 'X-Seasonly': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ email: 'admin@seasonly.fr', password: 'seasonly-admin' }) });
   assert.equal(res.status, 503);
@@ -420,7 +428,7 @@ test('referral: friend gets 10%, referrer earns 5% per friend up to 20%', async 
   const self = await client().call('POST', '/api/auth/signup', { first: 'Me', email: referrer.email, phone: '0600000099', consent: true, address: ADDR, gender: 'female', referral: referrer.referralCode });
   assert.equal(self.status, 400);
   // Referrer was notified by email.
-  assert.ok(ctx.db.prepare('SELECT 1 FROM outbox WHERE to_addr = ? AND subject LIKE ?').get(referrer.email, '%reward is ready%'));
+  assert.ok(await ctx.db.prepare('SELECT 1 FROM outbox WHERE to_addr = ? AND subject LIKE ?').get(referrer.email, '%reward is ready%'));
   // A refunded qualifying booking reverses the reward.
   const f = client();
   const fu = await signup(f, { referral: referrer.referralCode });
@@ -446,7 +454,7 @@ test('profile photo: metadata stripped, encrypted at rest, owner-only', async ()
   const up = await c.call('POST', '/api/me/avatar', null, { raw: { data: jpegWithExif(), type: 'image/jpeg' } });
   assert.equal(up.status, 200, JSON.stringify(up.data));
   assert.equal(up.data.user.hasAvatar, true);
-  const row = ctx.db.prepare('SELECT * FROM images WHERE owner = ?').get(`user:${u.id}`);
+  const row = await ctx.db.prepare('SELECT * FROM images WHERE owner = ?').get(`user:${u.id}`);
   assert.equal(row.private, 1);
   assert.ok(!Buffer.from(row.data).includes(Buffer.from('JFIF')), 'stored encrypted');
   const got = await c.call('GET', '/api/me/avatar');
@@ -464,7 +472,7 @@ test('profile photo: metadata stripped, encrypted at rest, owner-only', async ()
   assert.equal((await c.call('POST', '/api/me/avatar', null, { raw: { data: Buffer.from('<script>alert(1)</script>'), type: 'image/png' } })).status, 415);
   assert.equal((await c.call('POST', '/api/me/avatar', null, { raw: { data: Buffer.alloc(6 * 1024 * 1024, 1), type: 'image/jpeg' } })).status, 413);
   assert.equal((await c.call('DELETE', '/api/me/avatar')).data.user.hasAvatar, false);
-  assert.equal(ctx.db.prepare('SELECT COUNT(*) AS n FROM images WHERE owner = ?').get(`user:${u.id}`).n, 0);
+  assert.equal((await ctx.db.prepare('SELECT COUNT(*) AS n FROM images WHERE owner = ?').get(`user:${u.id}`)).n, 0);
 });
 
 test('PNG metadata is stripped', () => {
@@ -485,7 +493,7 @@ test('push subscription and account deletion', async () => {
   assert.equal((await c.call('GET', '/api/me')).data.user.push, true);
   assert.equal((await c.call('DELETE', '/api/me')).status, 200);
   assert.equal((await c.call('GET', '/api/me')).status, 401);
-  assert.equal(ctx.db.prepare("SELECT COUNT(*) AS n FROM push_subs WHERE endpoint = 'https://push.example.com/abc'").get().n, 0);
+  assert.equal((await ctx.db.prepare("SELECT COUNT(*) AS n FROM push_subs WHERE endpoint = 'https://push.example.com/abc'").get()).n, 0);
 });
 
 test('admin panel API', async () => {
@@ -522,12 +530,12 @@ test('admin panel API', async () => {
   r = await a.call('POST', '/api/admin/email', { audience: 'all', subject: 'Autumn edit', body: 'Bonjour {first},\n\nNew season!' });
   assert.equal(r.status, 200);
   assert.ok(r.data.recipients >= 1 && r.data.sent === r.data.recipients);
-  const mail = ctx.db.prepare("SELECT * FROM outbox WHERE subject = 'Autumn edit' LIMIT 1").get();
+  const mail = await ctx.db.prepare("SELECT * FROM outbox WHERE subject = 'Autumn edit' LIMIT 1").get();
   assert.ok(mail.body.startsWith('Bonjour ') && !mail.body.includes('{first}'));
   assert.equal((await a.call('POST', '/api/admin/email', { audience: 'one', to: 'nobody@x.fr', subject: 's', body: 'b' })).status, 400);
   r = await a.call('POST', '/api/admin/push', { audience: 'all', title: 'Hello', body: 'World', url: '/#book' });
   assert.equal(r.status, 200);
-  assert.ok(ctx.db.prepare("SELECT 1 FROM outbox WHERE channel = 'push' AND subject = 'Hello'").get());
+  assert.ok(await ctx.db.prepare("SELECT 1 FROM outbox WHERE channel = 'push' AND subject = 'Hello'").get());
   assert.ok((await a.call('GET', '/api/admin/outbox')).data.outbox.length > 3);
   // Settings.
   assert.equal((await a.call('PUT', '/api/admin/settings', { referral: { perFriend: 5, cap: 90, welcome: 10 } })).status, 400);
@@ -598,7 +606,7 @@ test('contests: enter, draw a random winner, prize appears in the winner profile
   assert.equal((await winner.c.call('GET', '/api/me/gifts')).data.gifts[0].status, 'used');
   const won = (await winner.c.call('GET', '/api/contests')).data.contests.find((x) => x.id === contest.id);
   assert.equal(won.won, true);
-  assert.ok(ctx.db.prepare("SELECT 1 FROM outbox WHERE channel = 'push' AND subject LIKE ?").get('%A gift from Seasonly%'));
+  assert.ok(await ctx.db.prepare("SELECT 1 FROM outbox WHERE channel = 'push' AND subject LIKE ?").get('%A gift from Seasonly%'));
   // Losers have no gift.
   const loser = players.find((p) => p !== winner);
   assert.equal((await loser.c.call('GET', '/api/me/gifts')).data.gifts.length, 0);
@@ -623,7 +631,7 @@ test('product giveaway ships to the saved address', async () => {
   assert.equal((await a.call('POST', `/api/admin/gifts/${g.id}/shipped`)).status, 200);
   assert.equal((await c.call('GET', '/api/me/gifts')).data.gifts[0].status, 'shipped');
   assert.equal((await a.call('POST', `/api/admin/gifts/${g.id}/shipped`)).status, 400, 'only once');
-  assert.ok(ctx.db.prepare('SELECT 1 FROM outbox WHERE to_addr = ? AND subject = ?').get(u.email, 'Your gift is on its way'));
+  assert.ok(await ctx.db.prepare('SELECT 1 FROM outbox WHERE to_addr = ? AND subject = ?').get(u.email, 'Your gift is on its way'));
 });
 
 test('gender is chosen at sign-up and can be changed', async () => {
@@ -643,11 +651,11 @@ test('emails and notifications follow the language of the app', async () => {
   const fr = client('fr');
   const uf = await signup(fr, { channel: 'email' });
   assert.equal(uf.lang, 'fr');
-  const code = ctx.db.prepare("SELECT * FROM outbox WHERE to_addr = ? AND subject LIKE '%code%' ORDER BY id DESC").get(uf.email);
+  const code = await ctx.db.prepare("SELECT * FROM outbox WHERE to_addr = ? AND subject LIKE '%code%' ORDER BY id DESC").get(uf.email);
   assert.match(code.subject, /est votre code Seasonly/);
   assert.match(code.body, /^Bonjour Marie/);
   await act(fr, 'book', { studio: 'canopee', service: 'glow', day: 3, slot: '11:30' });
-  const booked = ctx.db.prepare('SELECT * FROM outbox WHERE to_addr = ? ORDER BY id DESC').get(uf.email);
+  const booked = await ctx.db.prepare('SELECT * FROM outbox WHERE to_addr = ? ORDER BY id DESC').get(uf.email);
   assert.match(booked.subject, /^Votre Soin Glow est réservé/);
   assert.match(booked.body, /Itinéraire/);
   assert.doesNotMatch(booked.body, /Directions|Price:/, 'no English in a French email');
@@ -655,7 +663,7 @@ test('emails and notifications follow the language of the app', async () => {
   const ue = await signup(en, { channel: 'email' });
   assert.equal(ue.lang, 'en');
   await act(en, 'book', { studio: 'canopee', service: 'glow', day: 3, slot: '11:30' });
-  const bookedEn = ctx.db.prepare('SELECT * FROM outbox WHERE to_addr = ? ORDER BY id DESC').get(ue.email);
+  const bookedEn = await ctx.db.prepare('SELECT * FROM outbox WHERE to_addr = ? ORDER BY id DESC').get(ue.email);
   assert.match(bookedEn.subject, /^Your Soin Glow is booked/);
   assert.doesNotMatch(bookedEn.body, /Bonjour|Itinéraire/, 'no French in an English email');
   // Switching the app language switches the emails too.
@@ -667,9 +675,9 @@ test('emails and notifications follow the language of the app', async () => {
   await fr.call('GET', '/api/me', null, { headers: { 'X-Lang': 'fr' } });
   const r = await a.call('POST', '/api/admin/email', { audience: 'all', subject: 'Nouveautés', body: 'Bonjour {first}', subjectEn: 'News', bodyEn: 'Hello {first}' });
   assert.equal(r.status, 200);
-  assert.ok(ctx.db.prepare("SELECT 1 FROM outbox WHERE to_addr = ? AND subject = 'Nouveautés'").get(uf.email));
-  assert.ok(ctx.db.prepare("SELECT 1 FROM outbox WHERE to_addr = ? AND subject = 'News' AND body = 'Hello Marie'").get(ue.email));
-  assert.ok(!ctx.db.prepare("SELECT 1 FROM outbox WHERE to_addr = ? AND subject = 'Nouveautés'").get(ue.email));
+  assert.ok(await ctx.db.prepare("SELECT 1 FROM outbox WHERE to_addr = ? AND subject = 'Nouveautés'").get(uf.email));
+  assert.ok(await ctx.db.prepare("SELECT 1 FROM outbox WHERE to_addr = ? AND subject = 'News' AND body = 'Hello Marie'").get(ue.email));
+  assert.ok(!await ctx.db.prepare("SELECT 1 FROM outbox WHERE to_addr = ? AND subject = 'Nouveautés'").get(ue.email));
 });
 
 test('group booking for up to 5 people', async () => {
@@ -686,7 +694,7 @@ test('group booking for up to 5 people', async () => {
   assert.equal(b.mins, 30, 'the longest treatment sets the duration');
   assert.deepEqual(b.party.map((p) => p.serviceId), ['glow', 'signature', 'gym']);
   assert.equal(b.party[1].name, 'Zoé');
-  const mail = ctx.db.prepare('SELECT * FROM outbox WHERE to_addr = ? ORDER BY id DESC').get(u.email);
+  const mail = await ctx.db.prepare('SELECT * FROM outbox WHERE to_addr = ? ORDER BY id DESC').get(u.email);
   assert.match(mail.body, /3 people/);
   assert.match(mail.body, /Zoé: Soin Signature/);
   // Prices come from the server; a 6th person or an unknown treatment is refused.
@@ -706,7 +714,7 @@ test('skin scan: analysed on the server, never stored, miles once a day', async 
   assert.equal((await client().call('GET', '/api/config')).data.scan, 'server');
   const c = client('fr');
   await signup(c);
-  const imagesBefore = ctx.db.prepare('SELECT COUNT(*) AS n FROM images').get().n;
+  const imagesBefore = (await ctx.db.prepare('SELECT COUNT(*) AS n FROM images').get()).n;
   assert.equal((await c.call('POST', '/api/skin-scan', null, { raw: { data: Buffer.from('not an image'), type: 'image/jpeg' } })).status, 415);
   let r = await c.call('POST', '/api/skin-scan', null, { raw: { data: jpegWithExif(), type: 'image/jpeg' } });
   assert.equal(r.status, 200, JSON.stringify(r.data));
@@ -714,7 +722,7 @@ test('skin scan: analysed on the server, never stored, miles once a day', async 
   assert.deepEqual(r.data.scan.products, ['serum-tensiolift'], 'unknown products are dropped');
   assert.equal(r.data.result.earned, 15);
   assert.equal(r.data.state.scans[0].scores.calm, 90);
-  assert.equal(ctx.db.prepare('SELECT COUNT(*) AS n FROM images').get().n, imagesBefore, 'the photo is not kept');
+  assert.equal((await ctx.db.prepare('SELECT COUNT(*) AS n FROM images').get()).n, imagesBefore, 'the photo is not kept');
   r = await c.call('POST', '/api/skin-scan', null, { raw: { data: jpegWithExif(), type: 'image/jpeg' } });
   assert.equal(r.data.result.earned, 0, 'miles once a day');
   assert.equal(r.data.state.scans.length, 2);
@@ -737,7 +745,7 @@ test('collabs: seeded Seasonly x Blissim, event registration, admin management',
   assert.equal(r.status, 200);
   assert.equal(r.data.collab.registered, true);
   assert.equal(r.data.collab.registrations, ev.registrations + 1);
-  assert.ok(ctx.db.prepare("SELECT 1 FROM outbox WHERE to_addr = ? AND subject LIKE 'You''re registered%'").get(u.email));
+  assert.ok(await ctx.db.prepare("SELECT 1 FROM outbox WHERE to_addr = ? AND subject LIKE 'You''re registered%'").get(u.email));
   assert.equal((await client().call('POST', `/api/collabs/${ev.id}/join`)).status, 401);
   const a = await adminClient();
   const adm = (await a.call('GET', '/api/admin/collabs')).data.collabs.find((x) => x.id === ev.id);
@@ -796,4 +804,80 @@ test('a contest with as many winners as entrants gives everyone the prize', asyn
   const r = await a.call('POST', `/api/admin/contests/${id}/draw`);
   assert.equal(r.data.winners.length, 3);
   assert.deepEqual(r.data.winners.map((w) => w.id).sort(), users.map((u) => u.id).sort());
+});
+
+test('CRON_SECRET protects reminders and a second run does not send again', async () => {
+  const c = client();
+  await signup(c);
+  const booked = await act(c, 'book', { studio: 'canopee', service: 'gym', day: 6, slot: '16:00' });
+  assert.equal(booked.status, 200, JSON.stringify(booked.data));
+  const b = booked.data.result.booking;
+  const denied = await c.call('POST', '/api/internal/reminders', {});
+  assert.equal(denied.status, 401);
+  const wrong = await c.call('POST', '/api/internal/reminders', {}, { headers: { 'X-Cron-Secret': 'nope' } });
+  assert.equal(wrong.status, 401);
+  assert.equal(wrong.data.error !== undefined && !JSON.stringify(wrong.data).includes('test-cron-secret'), true);
+  const once = await fetch(base + '/api/internal/reminders', { method: 'POST', headers: { 'X-Seasonly': '1', 'X-Cron-Secret': 'test-cron-secret', 'Content-Type': 'application/json' }, body: '{}' });
+  // The route uses the real clock, not the booking's start, so drive the check directly too.
+  assert.equal(once.status, 200);
+  assert.equal(await ctx.runReminders(b.startAt - 30 * 60 * 1000), 1);
+  assert.equal(await ctx.runReminders(b.startAt - 20 * 60 * 1000), 0);
+  const pushes = await ctx.db.prepare("SELECT COUNT(*) AS n FROM outbox WHERE channel = 'push' AND subject LIKE ?").get('%starts at 16:00%');
+  assert.equal(pushes.n, 1);
+});
+
+test('production hides sign-up codes and refuses an unconfigured channel', async () => {
+  const logs = [];
+  const log = { info: (...a) => logs.push(a.join(' ')), warn: (...a) => logs.push(a.join(' ')), error: (...a) => logs.push(a.join(' ')) };
+  const prod = await createApp({
+    connectionString: database.connectionString,
+    env: { NODE_ENV: 'production', DEV_SHOW_CODES: '1', ADMIN_PASSWORD: 'prod-password-123', OTP_SEND_PER_IP: '1000', IMAGE_KEY: 'ab'.repeat(32), CRON_SECRET: 'test-cron-secret' },
+    log,
+  });
+  const s = await new Promise((ok) => { const x = prod.app.listen(0, '127.0.0.1', () => ok(x)); });
+  const url = `http://127.0.0.1:${s.address().port}`;
+  const res = await fetch(url + '/api/auth/signup', {
+    method: 'POST',
+    headers: { 'X-Seasonly': '1', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ first: 'Lea', last: 'Martin', email: 'lea-prod@example.fr', phone: '0611223344', consent: true, address: ADDR, gender: 'female', channel: 'email' }),
+  });
+  const text = await res.text();
+  assert.equal(res.status, 503, text);
+  assert.doesNotMatch(text, /devCode/);
+  const row = await prod.db.prepare("SELECT body FROM outbox WHERE to_addr = 'lea-prod@example.fr' ORDER BY id DESC").get();
+  const code = row.body.match(/\d{6}/)[0];
+  assert.equal(text.includes(code), false);
+  assert.equal(logs.join('\n').includes(code), false);
+  const closed = await fetch(url + '/api/admin/login', { method: 'POST', headers: { 'X-Seasonly': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ email: 'admin@seasonly.fr', password: 'nope' }) });
+  assert.equal(closed.status, 401);
+  s.close();
+});
+
+test('a push endpoint on a private address is refused', async () => {
+  const c = client();
+  await signup(c);
+  const r = await c.call('POST', '/api/push/subscribe', { subscription: { endpoint: 'https://127.0.0.1/push', keys: { p256dh: 'x', auth: 'y' } } });
+  assert.equal(r.status, 400);
+});
+
+test('the scheduled function posts the cron secret to the site URL', async () => {
+  const calls = [];
+  const prev = global.fetch;
+  global.fetch = async (url, opts) => {
+    if (String(url).includes('/api/internal/reminders') && String(url).startsWith('https://seasonly-app')) {
+      calls.push({ url: String(url), secret: opts.headers['X-Cron-Secret'], seasonly: opts.headers['X-Seasonly'] });
+      return new Response('{"ok":true}', { status: 200 });
+    }
+    return prev(url, opts);
+  };
+  process.env.URL = 'https://seasonly-app.netlify.app';
+  process.env.CRON_SECRET = 'cron-from-env';
+  const mod = await import('../netlify/functions/reminders.mjs');
+  const res = await mod.default();
+  global.fetch = prev;
+  assert.equal(res.status, 200);
+  assert.equal(calls[0].url, 'https://seasonly-app.netlify.app/api/internal/reminders');
+  assert.equal(calls[0].secret, 'cron-from-env');
+  assert.equal(calls[0].seasonly, '1');
+  assert.equal(mod.config.schedule, '* * * * *');
 });

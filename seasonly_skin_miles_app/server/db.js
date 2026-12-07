@@ -1,185 +1,121 @@
 'use strict';
-// SQLite through Node's built-in driver: no native build step, one file on disk.
-const fs = require('node:fs');
-const path = require('node:path');
-const { DatabaseSync } = require('node:sqlite');
+// Postgres through Netlify Database. Queries use db.sql (outside a transaction)
+// and a single pool client for BEGIN/COMMIT/ROLLBACK.
+const { AsyncLocalStorage } = require('node:async_hooks');
+const { getDatabase } = require('@netlify/database');
+const { types } = require('pg');
 
-const SCHEMA = `
-CREATE TABLE IF NOT EXISTS users (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  first TEXT NOT NULL,
-  last TEXT NOT NULL DEFAULT '',
-  email TEXT UNIQUE COLLATE NOCASE,
-  phone TEXT UNIQUE,
-  verified INTEGER NOT NULL DEFAULT 0,
-  -- Each contact detail is trusted only once a code sent to it was entered.
-  email_verified INTEGER NOT NULL DEFAULT 0,
-  phone_verified INTEGER NOT NULL DEFAULT 0,
-  referral_code TEXT UNIQUE,
-  referred_by TEXT,
-  state TEXT NOT NULL,
-  avatar_id TEXT,
-  address TEXT,
-  gender TEXT NOT NULL DEFAULT 'undisclosed',
-  lang TEXT NOT NULL DEFAULT 'fr',
-  created_at INTEGER NOT NULL,
-  last_login INTEGER
-);
-CREATE TABLE IF NOT EXISTS sessions (
-  token_hash TEXT PRIMARY KEY,
-  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  created_at INTEGER NOT NULL,
-  expires_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS otps (
-  id TEXT PRIMARY KEY,
-  user_id INTEGER,
-  purpose TEXT NOT NULL,
-  sms_hash TEXT,
-  email_hash TEXT,
-  channel TEXT NOT NULL,
-  attempts INTEGER NOT NULL DEFAULT 0,
-  sent_at INTEGER NOT NULL,
-  expires_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS products (
-  id TEXT PRIMARY KEY,
-  data TEXT NOT NULL,
-  updated_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS images (
-  id TEXT PRIMARY KEY,
-  owner TEXT NOT NULL,
-  mime TEXT NOT NULL,
-  private INTEGER NOT NULL,
-  iv BLOB,
-  tag BLOB,
-  data BLOB NOT NULL,
-  created_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS push_subs (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  endpoint TEXT NOT NULL UNIQUE,
-  p256dh TEXT NOT NULL,
-  auth TEXT NOT NULL,
-  created_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS outbox (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  channel TEXT NOT NULL,
-  to_addr TEXT NOT NULL,
-  subject TEXT,
-  body TEXT NOT NULL,
-  status TEXT NOT NULL,
-  error TEXT,
-  created_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS messages (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
-  kind TEXT NOT NULL,
-  topic TEXT,
-  ref TEXT,
-  rating INTEGER,
-  body TEXT NOT NULL,
-  status TEXT NOT NULL,
-  reply TEXT,
-  replied_at INTEGER,
-  created_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS contests (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  title TEXT NOT NULL,
-  period TEXT NOT NULL,
-  description TEXT NOT NULL DEFAULT '',
-  prize_kind TEXT NOT NULL,
-  prize_ref TEXT NOT NULL,
-  prize_label TEXT NOT NULL,
-  winners INTEGER NOT NULL DEFAULT 1,
-  starts_at INTEGER NOT NULL,
-  ends_at INTEGER NOT NULL,
-  status TEXT NOT NULL,
-  winner_ids TEXT,
-  title_en TEXT NOT NULL DEFAULT '',
-  description_en TEXT NOT NULL DEFAULT '',
-  created_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS contest_entries (
-  contest_id INTEGER NOT NULL REFERENCES contests(id) ON DELETE CASCADE,
-  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  created_at INTEGER NOT NULL,
-  PRIMARY KEY (contest_id, user_id)
-);
-CREATE TABLE IF NOT EXISTS gifts (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
-  kind TEXT NOT NULL,
-  ref TEXT NOT NULL,
-  label TEXT NOT NULL,
-  source TEXT NOT NULL,
-  note TEXT,
-  status TEXT NOT NULL,
-  code TEXT,
-  address TEXT,
-  created_at INTEGER NOT NULL,
-  shipped_at INTEGER
-);
-CREATE TABLE IF NOT EXISTS collabs (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  partner TEXT NOT NULL,
-  kind TEXT NOT NULL,
-  data TEXT NOT NULL,
-  image_id TEXT,
-  active INTEGER NOT NULL DEFAULT 1,
-  sort INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS collab_regs (
-  collab_id INTEGER NOT NULL REFERENCES collabs(id) ON DELETE CASCADE,
-  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  created_at INTEGER NOT NULL,
-  PRIMARY KEY (collab_id, user_id)
-);
-CREATE TABLE IF NOT EXISTS settings (
-  key TEXT PRIMARY KEY,
-  value TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS admin_sessions (
-  token_hash TEXT PRIMARY KEY,
-  expires_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
-CREATE INDEX IF NOT EXISTS idx_push_user ON push_subs(user_id);
-`;
+// COUNT(*) and other BIGINT values are numbers in this app, as they were in SQLite.
+types.setTypeParser(20, (value) => (value === null ? null : Number(value)));
 
-function openDb(file) {
-  if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
-  const db = new DatabaseSync(file);
-  db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
-  db.exec(SCHEMA);
-  // Columns added after the first release.
-  const cols = db.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
-  if (!cols.includes('address')) db.exec('ALTER TABLE users ADD COLUMN address TEXT');
-  if (!cols.includes('gender')) db.exec("ALTER TABLE users ADD COLUMN gender TEXT NOT NULL DEFAULT 'undisclosed'");
-  if (!cols.includes('lang')) db.exec("ALTER TABLE users ADD COLUMN lang TEXT NOT NULL DEFAULT 'fr'");
-  const ccols = db.prepare('PRAGMA table_info(contests)').all().map((c) => c.name);
-  if (!ccols.includes('title_en')) db.exec("ALTER TABLE contests ADD COLUMN title_en TEXT NOT NULL DEFAULT ''");
-  if (!ccols.includes('description_en')) db.exec("ALTER TABLE contests ADD COLUMN description_en TEXT NOT NULL DEFAULT ''");
+const als = new AsyncLocalStorage();
+const pools = new Map();
+// Tables whose INSERT should return the generated id (SQLite lastInsertRowid).
+const SERIAL = new Set(['users', 'push_subs', 'outbox', 'messages', 'contests', 'gifts', 'collabs']);
 
-  const q = (sql) => db.prepare(sql);
-  db.tx = (fn) => {
-    db.exec('BEGIN IMMEDIATE');
-    try { const r = fn(); db.exec('COMMIT'); return r; } catch (e) { db.exec('ROLLBACK'); throw e; }
-  };
-  db.getSetting = (key, fallback = null) => {
-    const row = q('SELECT value FROM settings WHERE key = ?').get(key);
-    return row ? JSON.parse(row.value) : fallback;
-  };
-  db.setSetting = (key, value) => {
-    q('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, JSON.stringify(value));
-  };
-  return db;
+function toPg(sql) {
+  const ignore = /insert\s+or\s+ignore\s+into/i.test(sql);
+  const src = sql.replace(/insert\s+or\s+ignore\s+into/gi, 'INSERT INTO');
+  let out = '';
+  let i = 0;
+  let n = 0;
+  while (i < src.length) {
+    if (src[i] === "'") {
+      const start = i;
+      i += 1;
+      while (i < src.length) {
+        if (src[i] === "'") {
+          if (src[i + 1] === "'") { i += 2; continue; }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      out += src.slice(start, i);
+      continue;
+    }
+    if (src[i] === '?') { n += 1; out += `$${n}`; i += 1; continue; }
+    const word = /^[A-Za-z_][A-Za-z0-9_]*/.exec(src.slice(i));
+    if (word && word[0].toUpperCase() === 'LIKE') { out += 'ILIKE'; i += word[0].length; continue; }
+    out += src[i];
+    i += 1;
+  }
+  if (ignore && !/\bon\s+conflict\b/i.test(out)) out += ' ON CONFLICT DO NOTHING';
+  return out;
 }
 
-module.exports = { openDb };
+function withReturning(sql) {
+  const m = /^\s*insert\s+into\s+([a-z_]+)/i.exec(sql);
+  if (!m || !SERIAL.has(m[1].toLowerCase())) return sql;
+  if (/\breturning\b/i.test(sql)) return sql;
+  return `${sql} RETURNING id`;
+}
+
+function openDb(opts = {}) {
+  const key = opts.connectionString || process.env.NETLIFY_DB_URL || 'default';
+  if (pools.has(key)) return pools.get(key);
+  const database = getDatabase(opts.connectionString ? { connectionString: opts.connectionString } : undefined);
+  // Outbound connections are closed after 60s idle. Release ours first.
+  if (database.pool && database.pool.options) database.pool.options.idleTimeoutMillis = 20_000;
+
+  async function exec(text, params) {
+    const pgSql = withReturning(toPg(text));
+    const client = als.getStore();
+    if (client) {
+      const res = await client.query(pgSql, params);
+      return { rows: res.rows, rowCount: res.rowCount ?? res.rows.length };
+    }
+    const rows = await database.sql.unsafe(pgSql, params);
+    const list = Array.isArray(rows) ? rows : [];
+    return { rows: list, rowCount: list.length };
+  }
+
+  function prepare(text) {
+    return {
+      get: (...params) => exec(text, params).then((r) => r.rows[0]),
+      all: (...params) => exec(text, params).then((r) => r.rows),
+      run: (...params) => exec(text, params).then((r) => ({
+        lastInsertRowid: r.rows[0] && r.rows[0].id,
+        changes: r.rowCount,
+        rows: r.rows,
+      })),
+    };
+  }
+
+  async function tx(fn) {
+    const client = await database.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await als.run(client, () => fn());
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      try { await client.query('ROLLBACK'); } catch { /* connection already failed */ }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async function getSetting(settingKey, fallback = null) {
+    const row = await prepare('SELECT value FROM settings WHERE key = ?').get(settingKey);
+    return row ? JSON.parse(row.value) : fallback;
+  }
+  async function setSetting(settingKey, value) {
+    await prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(settingKey, JSON.stringify(value));
+  }
+
+  const api = { sql: database.sql, pool: database.pool, prepare, tx, getSetting, setSetting, driver: database.driver };
+  pools.set(key, api);
+  return api;
+}
+
+async function closeAll() {
+  const open = [...pools.values()];
+  pools.clear();
+  for (const db of open) {
+    try { await db.pool.end(); } catch { /* already closed */ }
+  }
+}
+
+module.exports = { openDb, closeAll, toPg };

@@ -5,7 +5,7 @@
   "description": "Seasonly Paris app with the Skin Miles rewards game, plus its backend and admin panel.",
   "main": "server/index.js",
   "engines": {
-    "node": ">=22.13"
+    "node": ">=24"
   },
   "scripts": {
     "start": "node server/index.js",
@@ -16,8 +16,17 @@
   },
   "dependencies": {
     "@anthropic-ai/sdk": "0.135.0",
+    "@netlify/blobs": "^11.1.12",
+    "@netlify/database": "^2.0.4",
+    "@netlify/functions": "^6.2.0",
+    "@netlify/server": "^0.1.6",
     "express": "4.21.2",
     "nodemailer": "6.9.16",
+    "pg": "8.23.1",
     "web-push": "3.6.7"
+  },
+  "devDependencies": {
+    "@netlify/database-dev": "^1.0.2",
+    "playwright": "^1.57.0"
   }
 }
