@@ -91,4 +91,53 @@ const normalizeEmail = (raw) => {
 const maskPhone = (p) => p.replace(/^(\+\d{2})\d+(\d{2})$/, '$1 •• •• •• $2');
 const maskEmail = (e) => e.replace(/^(.)[^@]*(@.*)$/, '$1•••$2');
 
-module.exports = { token, sha256, safeEqual, hashPassword, checkPassword, rateLimiter, parseCookies, cookie, headers, csrf, normalizePhone, normalizeEmail, maskPhone, maskEmail };
+// Compare secrets without leaking the length or the value through timing.
+function secretMatch(got, expected) {
+  if (!expected) return false;
+  const a = crypto.createHash('sha256').update(String(got ?? ''), 'utf8').digest();
+  const b = crypto.createHash('sha256').update(String(expected), 'utf8').digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+function isPrivateAddress(ip) {
+  let host = String(ip).toLowerCase().replace(/%.+$/, '');
+  if (host.startsWith('::ffff:')) host = host.slice(7);
+  const v4 = host.split('.').map((n) => Number(n));
+  if (v4.length === 4 && v4.every((n) => n >= 0 && n <= 255)) {
+    const [a, b] = v4;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  if (host === '::1' || host === '::') return true;
+  if (/^f[cd]/.test(host)) return true; // fc00::/7
+  if (/^fe[89ab]/.test(host)) return true; // fe80::/10
+  return false;
+}
+
+const BLOCKED_HOST = /^(localhost|.*\.localhost|.*\.local|metadata\.google\.internal)$/i;
+
+// True only for an https URL whose host is not loopback, private, or link-local.
+async function isPublicHttps(raw) {
+  let url;
+  try { url = new URL(String(raw)); } catch { return false; }
+  if (url.protocol !== 'https:' || url.username || url.password) return false;
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  if (!host || BLOCKED_HOST.test(host) || isPrivateAddress(host)) return false;
+  if (require('node:net').isIP(host)) return !isPrivateAddress(host);
+  try {
+    const addrs = await require('node:dns').promises.lookup(host, { all: true, verbatim: true });
+    if (!addrs.length) return false;
+    return addrs.every((a) => !isPrivateAddress(a.address));
+  } catch (err) {
+    // A name that does not resolve is not a private address. A lookup that fails
+    // for another reason is refused. Push sending checks the address again.
+    return err && (err.code === 'ENOTFOUND' || err.code === 'ENODATA');
+  }
+}
+
+module.exports = { token, sha256, safeEqual, hashPassword, checkPassword, rateLimiter, parseCookies, cookie, headers, csrf, normalizePhone, normalizeEmail, maskPhone, maskEmail, secretMatch, isPublicHttps, isPrivateAddress };

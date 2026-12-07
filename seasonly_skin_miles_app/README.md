@@ -11,7 +11,7 @@ test/     API tests and a browser end-to-end test
 
 ## Run it
 
-Requires **Node.js 22.13 or later** (it uses Node's built-in SQLite).
+Requires **Node.js 24 or later**. The API uses Netlify Database (Postgres). Local tests start that database with `@netlify/database-dev`.
 
 ```bash
 cd seasonly_skin_miles_app
@@ -29,10 +29,7 @@ The app is published on Netlify from this folder (`netlify.toml`) at https://sea
 
 ## Production
 
-1. Copy `.env.example` to `.env` and fill it in: `ADMIN_PASSWORD`, `SMTP_URL` (email), `TWILIO_*` (SMS), `NODE_ENV=production`.
-2. Run with Docker (`docker build -t seasonly . && docker run -p 3000:3000 -v seasonly-data:/data --env-file .env seasonly`) or `npm start` on any Node host (Render, Railway, Fly.io, Scaleway, OVH…).
-3. Serve it over **HTTPS**. Push notifications and secure cookies require it.
-4. Back up `DATA_DIR`: it holds the database and the key that encrypts profile photos.
+The live host is Netlify Server with Netlify Database. Set the environment variables from `.env.example` in the Netlify UI (scope Functions), including `IMAGE_KEY` (64 hex characters) and `CRON_SECRET`. Do not commit them. Profile photos are encrypted with `IMAGE_KEY`; ritual videos are stored in Netlify Blobs. Booking reminders run from the scheduled function `reminders`, which calls `POST /api/internal/reminders`.
 
 In production, codes are never shown on screen. If no SMS or email provider is configured for the channel a customer picks, sign-up returns a clear error instead of silently failing.
 

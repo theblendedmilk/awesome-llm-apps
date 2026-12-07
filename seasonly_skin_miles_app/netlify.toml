@@ -1,9 +1,19 @@
-# Static hosting of the app (offline demo mode: accounts and codes stay on each phone).
-# The Node backend in server/ needs a Node host; see README.
+# Base directory on Netlify must be seasonly_skin_miles_app.
+# Static files in public/ are served by the CDN and win over the server on the same path.
 [build]
   publish = "public"
   command = ""
 
+[build.environment]
+  NODE_VERSION = "24"
+
+# EU (Frankfurt). Free plan can only use size "small" and one instance.
+[server]
+  region = "fra"
+  size = "small"
+  includedFiles = ["admin/**"]
+
+# Security headers apply to static responses. The server sets the same headers in code.
 [[headers]]
   for = "/*"
   [headers.values]

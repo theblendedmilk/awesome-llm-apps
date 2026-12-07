@@ -1,7 +1,10 @@
 'use strict';
-// Loads .env (if present) without extra dependencies, then starts the server.
+// Local Node entry. Netlify uses netlify/server/index.mjs instead.
+// Booking reminders are not on a timer here: the scheduled function calls
+// POST /api/internal/reminders.
 const fs = require('node:fs');
 const path = require('node:path');
+if (!process.env.TZ) process.env.TZ = 'Europe/Paris';
 const envFile = path.join(__dirname, '..', '.env');
 if (fs.existsSync(envFile)) {
   for (const line of fs.readFileSync(envFile, 'utf8').split('\n')) {
@@ -10,8 +13,7 @@ if (fs.existsSync(envFile)) {
   }
 }
 const { createApp } = require('./app');
-const { app, runReminders } = createApp();
-// Booking reminders: check every minute for treatments starting within the hour.
-setInterval(() => runReminders().catch((e) => console.error('reminders', e)), 60 * 1000).unref();
-const port = Number(process.env.PORT) || 3000;
-app.listen(port, () => console.log(`Seasonly running on http://localhost:${port}  ·  admin: http://localhost:${port}/admin`));
+createApp().then(({ app }) => {
+  const port = Number(process.env.PORT) || 3000;
+  app.listen(port, () => console.log(`Seasonly running on http://localhost:${port}  ·  admin: http://localhost:${port}/admin`));
+}).catch((err) => { console.error(err); process.exit(1); });

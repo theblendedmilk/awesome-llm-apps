@@ -8,6 +8,8 @@ const path = require('node:path');
 let playwright;
 try { playwright = require('playwright'); } catch { playwright = require('/opt/node22/lib/node_modules/playwright'); }
 const { createApp } = require('../server/app');
+const { closeAll } = require('../server/db');
+const { startDb } = require('./harness');
 
 const args = process.argv.slice(2);
 const RUNS = Number(args[args.indexOf('--runs') + 1]) || 1;
@@ -39,8 +41,9 @@ function skinPng() {
 const ENGLISH = /\b(the|your|you|and|with|Book|Shop|Rewards|Profile|Contest|Continue|Treatment|Settings|earned|Welcome|Daily|Start|Next|Step|Enter|Today|Share|Copy)\b/;
 
 async function run(n, browser) {
+  const database = await startDb();
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'seasonly-e2e-'));
-  const { app } = createApp({ dataDir, env: { DEV_SHOW_CODES: '1', OTP_SEND_PER_IP: '1000', OTP_VERIFY_PER_IP: '1000', ADMIN_EMAIL: ADMIN.email, ADMIN_PASSWORD: ADMIN.password, RITUAL_WATCH_SHARE: '0', ADMIN_LOGIN_PER_IP: '100' }, log: { info() {}, warn() {}, error: console.error } });
+  const { app } = await createApp({ connectionString: database.connectionString, dataDir, env: { DEV_SHOW_CODES: '1', OTP_SEND_PER_IP: '1000', OTP_VERIFY_PER_IP: '1000', ADMIN_EMAIL: ADMIN.email, ADMIN_PASSWORD: ADMIN.password, RITUAL_WATCH_SHARE: '0', ADMIN_LOGIN_PER_IP: '100' }, log: { info() {}, warn() {}, error: console.error } });
   const server = await new Promise((ok) => { const s = app.listen(0, '127.0.0.1', () => ok(s)); });
   const base = `http://127.0.0.1:${server.address().port}`;
   const photo = path.join(dataDir, 'me.png');
@@ -535,7 +538,13 @@ async function run(n, browser) {
     e.message = `${e.message}\n  (failed ${doing})`;
     throw e;
   } finally {
-    server.close();
+    for (const ctx of browser.contexts()) await ctx.close().catch(() => {});
+    if (server) {
+      server.closeAllConnections?.();
+      await new Promise((ok) => server.close(ok));
+    }
+    await closeAll();
+    await database.stop();
   }
 }
 
